@@ -1,0 +1,12 @@
+# ML / RAG large files
+models/
+embeddings/
+vectorstore/
+chroma/
+db/
+*.safetensors
+*.bin
+
+# Python
+__pycache__/
+.venv/
