@@ -158,20 +158,29 @@ class DocumentIngester:
             if len(chunk.page_content) < MIN_CHUNK_CHARS:
                 continue
 
+            # Detect if this is likely a Table of Contents (TOC) chunk
+            dot_count = chunk.page_content.count('.')
+            is_toc = dot_count > 15 or any(kw in chunk.page_content.lower()[:50] for kw in ["table of contents", "index", "contents"])
+            
+            # Generate a unique ID including filename and page to prevent cross-doc overlap
+            page = chunk.metadata.get("page", "?")
             content_hash = _content_hash(chunk.page_content)
-            if content_hash in self._seen_hashes:
+            chunk_id = f"{path.name}_p{page}_{content_hash}"
+            
+            if chunk_id in self._seen_hashes:
                 continue
-            self._seen_hashes.add(content_hash)
+            self._seen_hashes.add(chunk_id)
 
             # Enrich metadata
-            chunk.metadata["chunk_id"] = content_hash
+            chunk.metadata["chunk_id"] = chunk_id
             chunk.metadata["char_count"] = len(chunk.page_content)
+            chunk.metadata["is_toc"] = is_toc
 
             # Add context header for better retrieval
             page = chunk.metadata.get("page", "?")
             source = chunk.metadata.get("source", "unknown")
             chunk.page_content = (
-                f"[SOURCE: {source} | SOURCE_PAGE_NUMBER: {page}]\n"
+                f"--- DOCUMENT SOURCE: {source} | PAGE: {page} ---\n"
                 f"{chunk.page_content}"
             )
 

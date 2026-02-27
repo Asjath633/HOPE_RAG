@@ -82,7 +82,7 @@ def add_documents_batch(
     batch_size: int = 500,
 ) -> int:
     """
-    Add documents to the vector store in batches.
+    Add documents to the vector store in batches with unique IDs to prevent duplicates.
     Returns the total number of documents added.
     """
     store = get_vector_store()
@@ -90,8 +90,16 @@ def add_documents_batch(
 
     for i in range(0, len(documents), batch_size):
         batch = documents[i : i + batch_size]
+        
+        # Extract unique IDs from metadata to prevent climbing counts
+        # This ensures Chroma overwrites or ignores existing identical chunks
+        ids = [doc.metadata.get("chunk_id") for doc in batch]
+        # Filter out None IDs if any (though DocumentIngester should provide them)
+        if any(id is None for id in ids):
+            ids = None # Fallback to auto-gen if IDs are missing
+            
         try:
-            store.add_documents(batch)
+            store.add_documents(batch, ids=ids)
             total_added += len(batch)
             if len(documents) > batch_size:
                 logger.info(

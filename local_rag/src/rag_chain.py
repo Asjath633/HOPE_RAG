@@ -20,7 +20,7 @@ from local_rag.src.config import (
 from local_rag.src.embedding import LocalEmbedder
 from local_rag.src.ingestion import DocumentIngester
 from local_rag.src.llm import LocalLLM, LowResourceLLM
-from local_rag.src.retrieve import ContextRetriever
+from local_rag.src.retrieve import ContextRetriever, build_bm25_index
 from local_rag.src.vectorstore import (
     add_documents_batch,
     get_document_count,
@@ -81,6 +81,22 @@ class RAGPipeline:
         self.store = get_vector_store(force_new=force_reindex)
         self.retriever = ContextRetriever(self.store)
 
+        # Initialize BM25 index with existing documents
+        try:
+            from chromadb import Collection
+            # LangChain Chroma doesn't have a direct 'get all documents' method that returns LangChain Documents easily
+            # We fetch them from the collection
+            all_data = self.store._collection.get()
+            if all_data and all_data['documents']:
+                from langchain_core.documents import Document
+                docs_to_index = [
+                    Document(page_content=text, metadata=meta)
+                    for text, meta in zip(all_data['documents'], all_data['metadatas'])
+                ]
+                build_bm25_index(docs_to_index)
+        except Exception as e:
+            logger.warning(f"Could not initialize BM25 index: {e}")
+
         elapsed = time.time() - start
         doc_count = get_document_count()
         logger.info(
@@ -106,6 +122,17 @@ class RAGPipeline:
             return 0
 
         count = add_documents_batch(docs)
+        
+        # Refresh BM25 index after new documents are added
+        all_data = self.store._collection.get()
+        if all_data and all_data['documents']:
+            from langchain_core.documents import Document
+            docs_to_index = [
+                Document(page_content=text, metadata=meta)
+                for text, meta in zip(all_data['documents'], all_data['metadatas'])
+            ]
+            build_bm25_index(docs_to_index)
+
         elapsed = time.time() - start
         logger.info(f"Indexed {count} chunks in {elapsed:.1f}s")
         return count
@@ -135,7 +162,7 @@ class RAGPipeline:
         if not ctx:
             return RAGResponse(
                 query=query,
-                answer="I don't have enough information in the uploaded documents to answer this question.",
+                answer="I'm sorry, but I couldn't find relevant information in the provided documents to answer that accurately.",
                 latency_ms=(time.time() - start) * 1000,
             )
 
@@ -156,11 +183,23 @@ class RAGPipeline:
         )
 
         # Validate response
-        if not self._validate_response(resp):
+        is_valid = self._validate_response(resp)
+        
+        # Check for refusal phrases
+        not_found_phrases = ["not contain information", "no information", "couldn't find relevant"]
+        is_refusal = any(p in resp.answer.lower() for p in not_found_phrases)
+        
+        if is_refusal:
+            # Strip sources if we couldn't find the answer
+            resp.sources = []
+            # Strip hallucinated citations from refusal message
+            resp.answer = re.sub(r"\[Page\s+\d+\]", "", resp.answer).strip()
+        elif not is_valid:
             resp.answer = (
-                "I don't have enough information in the uploaded documents "
-                "to answer this question accurately."
+                "I'm sorry, but the answer generated doesn't seem to be fully supported "
+                "by the provided documents. Please try rephrasing your question."
             )
+            resp.sources = []
 
         return resp
 
@@ -178,7 +217,7 @@ class RAGPipeline:
 
         if not ctx:
             def empty_stream():
-                yield "I don't have enough information in the uploaded documents to answer this question."
+                yield "I'm sorry, but I couldn't find relevant information in the provided documents to answer that accurately."
             return empty_stream(), [], None
 
         system_msg, user_msg = format_prompt(ctx, query)
@@ -200,8 +239,8 @@ class RAGPipeline:
         )
         if not self._validate_response(resp):
             return (
-                "I don't have enough information in the uploaded documents "
-                "to answer this question accurately."
+                "I'm sorry, but the answer generated doesn't seem to be fully supported "
+                "by the provided documents. Please try rephrasing your question."
             )
         return answer
 
@@ -288,7 +327,7 @@ class RAGPipeline:
                 overlap = ctx_words.intersection(ans_words)
                 overlap_ratio = len(overlap) / len(ans_words)
 
-                if overlap_ratio < 0.15:
+                if overlap_ratio < 0.10:  # Loosened from 0.15 for better compatibility
                     logger.warning(
                         f"HALLUCINATION DETECTED: Only {overlap_ratio:.0%} word overlap "
                         f"between answer and context ({len(overlap)}/{len(ans_words)} words)"

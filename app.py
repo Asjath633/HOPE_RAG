@@ -708,7 +708,35 @@ def render_main_content() -> None:
 
     # ── Stats Bar ──────────────────────────────────────
     pdfs = get_existing_pdfs()
-    chunk_count = st.session_state.index_count if st.session_state.rag else 0
+    
+    # Calculate live chunk count from vector store
+    if st.session_state.rag:
+        try:
+            if st.session_state.current_pdf:
+                # Try filtering by 'filename' or 'source' (for backward compatibility)
+                # Note: Chroma '$or' requires a specific syntax, simplest for now is check filename
+                # which we just standardized in ingestion.py
+                all_data = st.session_state.rag.store._collection.get(
+                    where={"filename": st.session_state.current_pdf}
+                )
+                
+                # Fallback if filename metadata is missing (pre-update chunks)
+                if not all_data or not all_data['ids']:
+                     all_data = st.session_state.rag.store._collection.get(
+                        where={"source": st.session_state.current_pdf}
+                    )
+                
+                chunk_count = len(all_data['ids']) if all_data and all_data['ids'] else 0
+            else:
+                # Global count
+                chunk_count = st.session_state.rag.store._collection.count()
+                st.session_state.index_count = chunk_count # Keep session state in sync
+        except Exception as e:
+            logger.error(f"Error fetching chunk count: {e}")
+            chunk_count = st.session_state.index_count
+    else:
+        chunk_count = 0
+        
     msg_count = len(st.session_state.messages)
 
     st.markdown(f"""
@@ -719,7 +747,7 @@ def render_main_content() -> None:
         </div>
         <div class="stat-card">
             <div class="stat-value">{chunk_count}</div>
-            <div class="stat-label">Indexed Chunks</div>
+            <div class="stat-label">{'Current' if st.session_state.current_pdf else 'Total'} Chunks</div>
         </div>
         <div class="stat-card">
             <div class="stat-value">{msg_count}</div>
@@ -828,6 +856,11 @@ def render_main_content() -> None:
                 context=context,
             )
             st.session_state.messages.append(resp)
+            
+            # Sync index count to ensure UI doesn't drift
+            if st.session_state.rag:
+                st.session_state.index_count = get_document_count()
+                
             st.rerun()
 
         except Exception as e:

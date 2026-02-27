@@ -1,6 +1,11 @@
 """
-Context retrieval with hybrid search (semantic + BM25),
-cross-encoder reranking, keyword boosting, and source filtering.
+Production-grade hybrid retrieval pipeline:
+- Semantic vector search
+- BM25 lexical search
+- Query expansion
+- Cross-encoder reranking
+- Heading-aware boosting
+- No premature filtering (recall-first design)
 """
 
 import logging
@@ -8,55 +13,60 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from langchain_core.documents import Document
+from rank_bm25 import BM25Okapi
 
 from local_rag.src.config import (
-    BM25_WEIGHT,
     INITIAL_RETRIEVAL_K,
-    MIN_CONTEXT_LENGTH,
     MODELS_DIR,
-    RERANK_THRESHOLD,
-    RERANK_TOP_N,
-    SEMANTIC_WEIGHT,
-    SIMILARITY_THRESHOLD,
     TOP_K,
+    SEMANTIC_WEIGHT,
 )
 
 logger = logging.getLogger(__name__)
 
-# ── BM25 index (lazy-built) ──────────────────────────────────
+# ─────────────────────────────────────────────────────────────
+# BM25 GLOBALS
+# ─────────────────────────────────────────────────────────────
 _bm25_index = None
 _bm25_docs: List[Document] = []
 
-# ── Reranker singleton ────────────────────────────────────────
+
+def build_bm25_index(all_docs: List[Document]):
+    """Build BM25 index once at startup."""
+    global _bm25_index, _bm25_docs
+    _bm25_docs = all_docs
+    tokenized = [doc.page_content.lower().split() for doc in all_docs]
+    _bm25_index = BM25Okapi(tokenized)
+    logger.info("BM25 index built successfully")
+
+
+# ─────────────────────────────────────────────────────────────
+# RERANKER
+# ─────────────────────────────────────────────────────────────
 _ranker_instance = None
-_ranker_loaded = False
 
 
 def _get_ranker():
-    """Lazy-load the cross-encoder reranker."""
-    global _ranker_instance, _ranker_loaded
-    if _ranker_loaded:
+    global _ranker_instance
+    if _ranker_instance:
         return _ranker_instance
-    _ranker_loaded = True
     try:
         from flashrank import Ranker
-        model_path = MODELS_DIR / "reranker"
-        if model_path.exists():
-            _ranker_instance = Ranker(model_name="ms-marco-MiniLM-L-12-v2", cache_dir=str(MODELS_DIR))
-        else:
-            _ranker_instance = Ranker(model_name="ms-marco-MiniLM-L-12-v2", cache_dir=str(MODELS_DIR))
+        _ranker_instance = Ranker(
+            model_name="ms-marco-MiniLM-L-12-v2",
+            cache_dir=str(MODELS_DIR),
+        )
         logger.info("Cross-encoder reranker loaded")
-    except ImportError:
-        logger.info("flashrank not installed — skipping reranking")
-        _ranker_instance = None
     except Exception as e:
         logger.warning(f"Could not load reranker: {e}")
         _ranker_instance = None
     return _ranker_instance
 
 
-def _normalize_scores(scores: List[float]) -> List[float]:
-    """Min-max normalize a list of scores to [0, 1]."""
+# ─────────────────────────────────────────────────────────────
+# UTILITIES
+# ─────────────────────────────────────────────────────────────
+def _normalize(scores: List[float]) -> List[float]:
     if not scores:
         return scores
     lo, hi = min(scores), max(scores)
@@ -65,163 +75,187 @@ def _normalize_scores(scores: List[float]) -> List[float]:
     return [(s - lo) / (hi - lo) for s in scores]
 
 
-def _preprocess_query(query: str) -> str:
-    """Basic query preprocessing: normalize whitespace, fix common typos."""
-    query = re.sub(r"\s+", " ", query.strip())
-    # common tech typo corrections
-    typo_map = {
-        "opps": "oops",
-        "opp": "oop",
-        "programing": "programming",
-        "databse": "database",
-        "alogirthm": "algorithm",
-    }
-    words = query.split()
-    corrected = [typo_map.get(w.lower(), w) for w in words]
-    return " ".join(corrected)
+def _expand_query(query: str) -> str:
+    """Simple query expansion for better recall."""
+    q = query.lower()
+    expansion = ""
+
+    if "application" in q:
+        expansion += " use cases industry healthcare finance marketing spam fraud recommendation"
+
+    if "ai vs" in q or "difference" in q:
+        expansion += " comparison hierarchy relationship"
+
+    return query + expansion
 
 
+def _heading_boost(doc: Document, score: float) -> float:
+    text = doc.page_content.lower()
+
+    # Boost section titles & application sections
+    if re.search(r"\bapplication|engellam|saapaadu\b", text):
+        score += 0.25
+
+    if re.search(r"\bai vs|machine learning vs|deep learning\b", text):
+        score += 0.20
+
+    return score
+
+
+# ─────────────────────────────────────────────────────────────
+# MAIN RETRIEVER
+# ─────────────────────────────────────────────────────────────
 class ContextRetriever:
-    """
-    Production retrieval pipeline:
-    1. Semantic vector search
-    2. Optional cross-encoder reranking
-    3. Keyword boosting
-    4. Score normalization and thresholding
-    """
-
-    def __init__(
-        self,
-        vector_store,
-        top_k: int = TOP_K,
-        initial_k: int = INITIAL_RETRIEVAL_K,
-    ):
+    def __init__(self, vector_store, top_k: int = TOP_K, initial_k: int = INITIAL_RETRIEVAL_K):
         self.vector_store = vector_store
         self.top_k = top_k
         self.initial_k = initial_k
 
-    def _keyword_boost(
-        self, query: str, docs_with_scores: List[Tuple[Document, float]]
-    ) -> List[Tuple[Document, float]]:
-        """Boost documents that contain query keywords."""
-        keywords = set(re.findall(r"\w+", query.lower()))
-        boosted = []
-        for doc, score in docs_with_scores:
-            text = doc.page_content.lower()
-            # Count keyword matches
-            matches = sum(1 for kw in keywords if kw in text)
-            # Boost proportional to keyword coverage
-            coverage = matches / max(len(keywords), 1)
-            bonus = 0.15 * coverage
-            boosted.append((doc, score + bonus))
-        return boosted
-
     def get_context_and_sources(
-        self, query: str, source: Optional[str] = None
+        self,
+        query: str,
+        source: Optional[str] = None,
     ) -> Tuple[str, List[Dict], List[Document], int, int]:
-        """
-        Full retrieval pipeline.
 
-        Returns:
-            context: concatenated text for LLM
-            sources: list of source metadata dicts
-            docs: the Document objects
-            n_retrieved: initial candidate count
-            n_after_rerank: count after reranking
-        """
-        # Preprocess query
-        processed_query = _preprocess_query(query)
+        expanded_query = _expand_query(query)
 
-        # Build filter
-        search_kwargs: Dict = {}
-        if source:
-            search_kwargs["filter"] = {"source": source}
+        # ─────────────────────────
+        # Stage 1: Semantic Search
+        # ─────────────────────────
+        semantic_results = self.vector_store.similarity_search_with_relevance_scores(
+            expanded_query,
+            k=self.initial_k,
+        )
 
-        # ── Stage 1: Semantic search ──────────────────────────
-        try:
-            candidates = self.vector_store.similarity_search_with_relevance_scores(
-                processed_query, k=self.initial_k, **search_kwargs
-            )
-        except Exception:
-            # Fallback to basic similarity search
-            candidates = self.vector_store.similarity_search_with_score(
-                processed_query, k=self.initial_k, **search_kwargs
-            )
+        semantic_docs = [doc for doc, _ in semantic_results]
+        semantic_scores = [score for _, score in semantic_results]
 
-        n_retrieved = len(candidates)
-        if not candidates:
-            logger.warning("No candidates retrieved from vector store")
-            return "", [], [], 0, 0
+        # ─────────────────────────
+        # Stage 2: BM25 Search
+        # ─────────────────────────
+        bm25_docs = []
+        bm25_scores = []
 
-        docs = [doc for doc, _ in candidates]
-        scores = [score for _, score in candidates]
+        if _bm25_index:
+            tokenized_query = expanded_query.lower().split()
+            scores = _bm25_index.get_scores(tokenized_query)
+            top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:self.initial_k]
 
-        # ── Stage 2: Cross-encoder reranking ──────────────────
+            for idx in top_indices:
+                bm25_docs.append(_bm25_docs[idx])
+                bm25_scores.append(scores[idx])
+
+        # ─────────────────────────
+        # Merge Semantic + BM25
+        # ─────────────────────────
+        combined_dict = {}
+
+        for doc, score in zip(semantic_docs, semantic_scores):
+            combined_dict[doc.page_content] = {"doc": doc, "semantic": score, "bm25": 0}
+
+        for doc, score in zip(bm25_docs, bm25_scores):
+            if doc.page_content in combined_dict:
+                combined_dict[doc.page_content]["bm25"] = score
+            else:
+                combined_dict[doc.page_content] = {"doc": doc, "semantic": 0, "bm25": score}
+
+        docs = []
+        hybrid_scores = []
+
+        semantic_vals = [v["semantic"] for v in combined_dict.values()]
+        bm25_vals = [v["bm25"] for v in combined_dict.values()]
+
+        norm_semantic = _normalize(semantic_vals)
+        norm_bm25 = _normalize(bm25_vals)
+
+        for i, key in enumerate(combined_dict.keys()):
+            doc = combined_dict[key]["doc"]
+            hybrid = SEMANTIC_WEIGHT * norm_semantic[i] + (1 - SEMANTIC_WEIGHT) * norm_bm25[i]
+            
+            # Penalize TOC chunks so actual content rises to the top
+            if doc.metadata.get("is_toc", False):
+                hybrid -= 0.4
+                
+            hybrid = _heading_boost(doc, hybrid)
+
+            docs.append(doc)
+            hybrid_scores.append(hybrid)
+
+        # Sort by hybrid score
+        ranked = sorted(zip(docs, hybrid_scores), key=lambda x: x[1], reverse=True)
+
+        docs = [d for d, _ in ranked]
+        scores = [s for _, s in ranked]
+
+        # ─────────────────────────
+        # Stage 3: Cross-Encoder Rerank
+        # ─────────────────────────
         ranker = _get_ranker()
-        if ranker and docs:
+        if ranker:
             try:
                 from flashrank import RerankRequest
-                passages = [
-                    {"id": i, "text": d.page_content}
-                    for i, d in enumerate(docs)
-                ]
-                rerank_req = RerankRequest(query=processed_query, passages=passages)
+                passages = [{"id": i, "text": d.page_content} for i, d in enumerate(docs)]
+                rerank_req = RerankRequest(query=expanded_query, passages=passages)
                 reranked = ranker.rerank(rerank_req)
 
-                # flashrank returns list of dicts with 'id', 'text', 'score'
-                rerank_map = {}
-                for item in reranked:
-                    idx = item.get("id", None)
-                    if idx is not None:
-                        rerank_map[idx] = item.get("score", 0.0)
+                rerank_map = {item["id"]: item["score"] for item in reranked}
 
-                if rerank_map:
-                    # Combine semantic and rerank scores
-                    norm_semantic = _normalize_scores(scores)
-                    rerank_scores = [rerank_map.get(i, 0.0) for i in range(len(docs))]
-                    norm_rerank = _normalize_scores(rerank_scores)
+                rerank_scores = [rerank_map.get(i, 0.0) for i in range(len(docs))]
+                norm_rerank = _normalize(rerank_scores)
 
-                    combined = []
-                    for i, doc in enumerate(docs):
-                        hybrid_score = (
-                            SEMANTIC_WEIGHT * norm_semantic[i]
-                            + (1 - SEMANTIC_WEIGHT) * norm_rerank[i]
-                        )
-                        combined.append((doc, hybrid_score))
+                final_scores = [
+                    0.5 * scores[i] + 0.5 * norm_rerank[i]
+                    for i in range(len(scores))
+                ]
 
-                    combined.sort(key=lambda x: x[1], reverse=True)
-                    docs = [d for d, _ in combined]
-                    scores = [s for _, s in combined]
-                    logger.debug(f"Reranked {len(docs)} documents")
-            except Exception as exc:
-                logger.warning(f"Reranking failed, using semantic scores only: {exc}")
+                ranked = sorted(zip(docs, final_scores), key=lambda x: x[1], reverse=True)
+                docs = [d for d, _ in ranked]
+                scores = [s for _, s in ranked]
 
-        n_after_rerank = len(docs)
+            except Exception as e:
+                logger.warning(f"Reranking failed: {e}")
 
-        # ── Stage 3: Keyword boosting ─────────────────────────
-        docs_with_scores = list(zip(docs, scores if len(scores) == len(docs) else [0.5] * len(docs)))
-        boosted = self._keyword_boost(processed_query, docs_with_scores)
-        boosted.sort(key=lambda x: x[1], reverse=True)
+        # ─────────────────────────
+        # Final Top-K (NO threshold filtering)
+        # ─────────────────────────
+        # Decide how many chunks to send dynamically
+        final_k = self.top_k
 
-        # Take top_k
-        top_docs = [d for d, _ in boosted[: self.top_k]]
+        if len(scores) > 1:
+            score_gap = scores[0] - scores[1]
 
-        # ── Build output ──────────────────────────────────────
+            # If top result is clearly dominant, return at least 5
+            if score_gap > 0.25:
+                final_k = max(5, self.top_k)  # never less than 5
+            else:
+                final_k = min(len(docs), max(5, self.top_k))  # allow top 5+ if available
+
+        top_docs = docs[:final_k]
+        top_scores = scores[:final_k]
+
+        # ── Debug Printing for Terminal ───────────────────────
+        print(f"\n🚀 Final Ranked Chunks (Top {len(top_docs)}):")
+        print(f"{'Rank':<5} | {'Score':<8} | {'Source (Page)':<25} | {'Content Preview'}")
+        print("-" * 110)
+        for i, (doc, score) in enumerate(zip(top_docs, top_scores)):
+            source_info = f"{doc.metadata.get('filename', 'unk')} (P{doc.metadata.get('page', '?')})"
+            preview = doc.page_content[:80].replace('\n', ' ')
+            print(f"{i+1:<5} | {score:<8.4f} | {source_info:<25} | {preview}...")
+        print("-" * 110 + "\n")
+
+        context = "\n\n---\n\n".join(d.page_content for d in top_docs)
+
+        print("\n======= CONTEXT SENT TO LLM =======")
+        print(context)
+        print("===================================")
+
         sources = []
         for doc in top_docs:
             meta = doc.metadata
             sources.append({
-                "title": meta.get("source", meta.get("filename", "unknown")),
-                "filename": meta.get("filename", meta.get("source", "unknown")),
+                "filename": meta.get("filename", "unknown"),
                 "page": meta.get("page", "?"),
-                "score": boosted[0][1] if boosted else 0.0,
                 "chunk_id": meta.get("chunk_id", ""),
             })
 
-        context = "\n\n---\n\n".join(d.page_content for d in top_docs)
-
-        if len(context) < MIN_CONTEXT_LENGTH:
-            logger.warning(f"Context too short ({len(context)} chars)")
-            return "", [], [], n_retrieved, n_after_rerank
-
-        return context, sources, top_docs, n_retrieved, n_after_rerank
+        return context, sources, top_docs, len(semantic_docs), len(top_docs)

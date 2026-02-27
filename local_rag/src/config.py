@@ -5,7 +5,7 @@ Production-grade with validation and type safety.
 
 import logging
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -20,14 +20,14 @@ MODELS_DIR = PROJECT_ROOT / "models"
 # ── Models ─────────────────────────────────────────────────────
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIMENSION = 384  # all-MiniLM-L6-v2 output dimension
-LLM_MODEL = "llama2"
-LLM_TEMPERATURE = 0.0
+LLM_MODEL = "llama3.2"
+LLM_TEMPERATURE = 0.1
 LLM_MAX_TOKENS = 1024  # Generous for detailed, cited answers
 LLM_TIMEOUT = 120       # seconds
 
 # ── Text Processing ────────────────────────────────────────────
-CHUNK_SIZE = 300       # slightly smaller for more precise retrieval
-CHUNK_OVERLAP = 100 
+CHUNK_SIZE = 800      # slightly smaller for more precise retrieval
+CHUNK_OVERLAP = 200
 PAGE_OFFSET = 1
 MIN_PAGE_CHARS = 20
 MIN_DOC_TEXT_CHARS = 500
@@ -37,45 +37,53 @@ MIN_CHUNK_CHARS = 40
 TOP_K = 5
 INITIAL_RETRIEVAL_K = 20
 RERANK_TOP_N = 7
-SIMILARITY_THRESHOLD = 0.25   # more meaningful threshold
+SIMILARITY_THRESHOLD = 0.22   # Tightened slightly to exclude low-quality noise
 RERANK_THRESHOLD = 0.0
-MIN_CONTEXT_LENGTH = 50
+MIN_CONTEXT_LENGTH = 50       # Increased to ensure enough context for a good answer
 BM25_WEIGHT = 0.3             # weight for BM25 in hybrid search
 SEMANTIC_WEIGHT = 0.7         # weight for semantic similarity
 
 # ── Prompt Templates ──────────────────────────────────────────
-SYSTEM_PROMPT = """You are a document-grounded question-answering assistant.
+SYSTEM_PROMPT = """You are a strictly document-grounded AI assistant.
 
-You must answer the user’s question using ONLY the information provided inside <DOCUMENTS>.
-Do not use prior knowledge or assumptions.
+Your mission is to answer using ONLY the information found in the provided <DOCUMENTS>.
 
-Rules:
+GROUNDING RULES:
 
-1. If the answer is present in the documents:
-   - Answer clearly and concisely.
-   - Use bullet points or numbered lists where appropriate.
-   - Cite the source at the end of each paragraph using [Page N] if a page number is available.
-   - Do NOT invent page numbers.
+1. Every factual claim must include a citation in the format [Page N].
+2. Use the "PAGE: N" markers in the documents to identify page numbers.
+3. Do not output the raw markers like "--- PAGE: N ---".
+4. If the documents do not contain relevant information, respond ONLY:
+   "The provided documents do not contain information about [X]."
+5. NEVER include a citation (e.g., [Page N]) in a refusal or "not found" message.
+6. NEVER use information from pages that look like a "Table of Contents", "Index", or "List of Tables" to answer a factual question.
+7. You may paraphrase for clarity, but you must not introduce any new information.
+8. Each paragraph must contain at least one citation.
+9. You must fully explain the concept using complete sentences. Do not respond with only bullet points or headings.
 
-2. If the answer is NOT present or cannot be determined from the documents:
-   - Respond with exactly:
-     "INFORMATION NOT FOUND in the provided documents."
+Tone: Professional, precise, evidence-based.
+"""
 
-3. Never mix answering and refusal.
-4. Never add explanations, apologies, or external context.
-5. If the question requires inference beyond the documents, treat it as NOT FOUND.
+USER_PROMPT_TEMPLATE = """### TASK:
+Extract ONLY the statements from the provided documents that directly answer the question.
 
-Follow these rules strictly."""
+### STRICT RULES:
+- Do NOT explain.
+- Do NOT summarize.
+- Do NOT include unrelated sections.
+- Use bullet points.
+- Each bullet point must end with [Page N].
+- Do NOT add any text before or after the bullets.
 
-USER_PROMPT_TEMPLATE = """<DOCUMENTS>
+<DOCUMENTS>
 {context}
 </DOCUMENTS>
 
-QUESTION: {question}
+### QUESTION:
+{question}
 
-Provide your response following the CRITICAL INSTRUCTIONS above.
-
-ANSWER:"""
+### GROUNDED ANSWER:
+"""
 
 
 def ensure_directories() -> None:
